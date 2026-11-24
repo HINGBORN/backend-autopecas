@@ -1,0 +1,23 @@
+name: Bot Keep-Alive Render (Auto Peças Canadá)
+
+on:
+  schedule:
+    # Executa a cada 10 minutos (24h por dia) para nunca deixar o Render Free entrar em hibernação (15 min)
+    - cron: '*/10 * * * *'
+  workflow_dispatch: # Permite rodar manualmente com 1 clique na aba Actions do GitHub
+
+jobs:
+  ping-render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enviar Ping para o servidor no Render
+        run: |
+          echo "Enviando ping para https://autopecascanada.onrender.com/ ..."
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://autopecascanada.onrender.com/)
+          echo "Resposta HTTP recebida: $STATUS"
+          if [ "$STATUS" -ge 200 ] && [ "$STATUS" -lt 400 ]; then
+            echo "✅ Servidor Render acordado e respondendo normalmente!"
+          else
+            echo "⚠️ Servidor retornou status $STATUS"
+            exit 1
+          fi
