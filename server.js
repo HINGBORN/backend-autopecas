@@ -28,9 +28,10 @@ const pecaSchema = new mongoose.Schema({
 
 const Peca = mongoose.model('Peca', pecaSchema);
 
-// Schema de Histórico (Movimentações de Estoque e Histórico de Vendas)
+// Schema de Histórico (Movimentações de Estoque, Orçamentos Pendentes e Histórico de Vendas)
 const historicoSchema = new mongoose.Schema({
-  tipo: { type: String, required: true }, // 'venda' | 'saida_estoque' | 'entrada_estoque'
+  tipo: { type: String, required: true }, // 'orcamento_pendente' | 'venda' | 'saida_estoque' | 'entrada_estoque'
+  status: { type: String, default: 'concluido' }, // 'pendente' | 'aprovado' | 'cancelado' | 'concluido'
   data: { type: Date, default: Date.now },
   pecaId: String,
   codigoPeca: String,
@@ -41,10 +42,15 @@ const historicoSchema = new mongoose.Schema({
   valorTotal: { type: Number, default: 0 },
   motivo: String, // Ex: 'Venda Balcão', 'Venda Orçamento #1234', 'Devolução/Avaria', 'Ajuste'
   cliente: String,
+  clienteFone: String,
+  veiculo: String,
   vendedor: String,
   orcamentoNumero: String,
+  dadosOrcamentoCabecalho: mongoose.Schema.Types.Mixed,
   itensVenda: [
     {
+      tipo: String,
+      origem: String,
       codigo: String,
       descricao: String,
       qtd: Number,
@@ -620,6 +626,7 @@ app.post('/historico', async (req, res) => {
 
     const novoRegistro = new Historico({
       tipo: tipo || 'venda',
+      status: req.body.status || (tipo === 'orcamento_pendente' ? 'pendente' : 'concluido'),
       pecaId,
       codigoPeca,
       nomePeca,
@@ -627,10 +634,13 @@ app.post('/historico', async (req, res) => {
       quantidade: qtdNum,
       valorUnitario: Number(valorUnitario) || 0,
       valorTotal: Number(valorTotal) || ((Number(valorUnitario) || 0) * qtdNum),
-      motivo: motivo || (tipo === 'venda' ? 'Venda realizada' : 'Saída de estoque'),
+      motivo: motivo || (tipo === 'venda' ? 'Venda realizada' : (tipo === 'orcamento_pendente' ? 'Aguardando confirmação do cliente' : 'Saída de estoque')),
       cliente: cliente || 'Consumidor',
+      clienteFone: req.body.clienteFone || '',
+      veiculo: req.body.veiculo || '',
       vendedor: vendedor || 'Admin',
       orcamentoNumero,
+      dadosOrcamentoCabecalho: req.body.dadosOrcamentoCabecalho || {},
       itensVenda: Array.isArray(itensVenda) ? itensVenda : []
     });
 
@@ -638,6 +648,60 @@ app.post('/historico', async (req, res) => {
     res.status(201).json(novoRegistro);
   } catch (error) {
     res.status(500).json({ message: "Erro ao registrar no histórico." });
+  }
+});
+
+// Aprovar um Orçamento Pendente ("Deu certo a compra!"): transforma em Venda e dá baixa automática no estoque
+app.put('/historico/:_id/aprovar', async (req, res) => {
+  try {
+    const reg = await Historico.findById(req.params._id);
+    if (!reg) {
+      return res.status(404).json({ message: "Orçamento não encontrado." });
+    }
+
+    if (reg.tipo === 'venda' && reg.status === 'aprovado') {
+      return res.json(reg);
+    }
+
+    // Dá baixa automática nas peças cadastradas do estoque e cria registro de saída de cada peça
+    if (Array.isArray(reg.itensVenda) && reg.itensVenda.length > 0) {
+      for (const item of reg.itensVenda) {
+        if (item.codigo && item.codigo !== 'AVULSO' && item.codigo !== '-' && item.tipo !== 'servico') {
+          const pecaItem = await Peca.findOne({ id: String(item.codigo).replace('#', '').trim() });
+          if (pecaItem) {
+            const qtdItem = Math.max(1, Number(item.qtd) || 1);
+            pecaItem.estoque = Math.max(0, (Number(pecaItem.estoque) || 0) - qtdItem);
+            await pecaItem.save();
+
+            await Historico.create({
+              tipo: 'saida_estoque',
+              status: 'concluido',
+              pecaId: String(pecaItem._id),
+              codigoPeca: pecaItem.id,
+              nomePeca: pecaItem.nome,
+              marca: pecaItem.marca,
+              quantidade: qtdItem,
+              valorUnitario: Number(item.precoUnit) || pecaItem.preco || 0,
+              valorTotal: Number(item.total) || ((Number(item.precoUnit) || 0) * qtdItem),
+              motivo: `Saída por Venda Aprovada (Orçamento Nº ${reg.orcamentoNumero || '-'})`,
+              cliente: reg.cliente || 'Consumidor',
+              vendedor: reg.vendedor || 'Admin',
+              orcamentoNumero: reg.orcamentoNumero
+            });
+          }
+        }
+      }
+    }
+
+    reg.tipo = 'venda';
+    reg.status = 'aprovado';
+    reg.data = new Date();
+    reg.motivo = `Venda Aprovada — Orçamento Nº ${reg.orcamentoNumero || '-'}`;
+    await reg.save();
+
+    res.json(reg);
+  } catch (error) {
+    res.status(500).json({ message: "Erro ao aprovar orçamento pendente." });
   }
 });
 
