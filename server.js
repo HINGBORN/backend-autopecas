@@ -28,6 +28,35 @@ const pecaSchema = new mongoose.Schema({
 
 const Peca = mongoose.model('Peca', pecaSchema);
 
+// Schema de Histórico (Movimentações de Estoque e Histórico de Vendas)
+const historicoSchema = new mongoose.Schema({
+  tipo: { type: String, required: true }, // 'venda' | 'saida_estoque' | 'entrada_estoque'
+  data: { type: Date, default: Date.now },
+  pecaId: String,
+  codigoPeca: String,
+  nomePeca: String,
+  marca: String,
+  quantidade: { type: Number, default: 1 },
+  valorUnitario: { type: Number, default: 0 },
+  valorTotal: { type: Number, default: 0 },
+  motivo: String, // Ex: 'Venda Balcão', 'Venda Orçamento #1234', 'Devolução/Avaria', 'Ajuste'
+  cliente: String,
+  vendedor: String,
+  orcamentoNumero: String,
+  itensVenda: [
+    {
+      codigo: String,
+      descricao: String,
+      qtd: Number,
+      precoUnit: Number,
+      desconto: Number,
+      total: Number
+    }
+  ]
+});
+
+const Historico = mongoose.model('Historico', historicoSchema);
+
 const BACKEND_URL = process.env.RENDER_EXTERNAL_URL || 'https://autopecascanada.onrender.com';
 
 function formatarMoedaBRL(valor) {
@@ -492,10 +521,132 @@ app.delete('/pecas', async (req, res) => {
 // Deletar uma peça específica
 app.delete('/pecas/:_id', async (req, res) => {
   try {
-    await Peca.findByIdAndDelete(req.params._id);
+    const pecaRemovida = await Peca.findByIdAndDelete(req.params._id);
+    if (pecaRemovida) {
+      await Historico.create({
+        tipo: 'saida_estoque',
+        pecaId: String(pecaRemovida._id),
+        codigoPeca: pecaRemovida.id || '-',
+        nomePeca: pecaRemovida.nome || 'Peça Excluída',
+        marca: pecaRemovida.marca || '',
+        quantidade: pecaRemovida.estoque || 1,
+        valorUnitario: pecaRemovida.preco || 0,
+        valorTotal: (pecaRemovida.preco || 0) * (pecaRemovida.estoque || 1),
+        motivo: 'Exclusão de cadastro do estoque'
+      }).catch(() => {});
+    }
     res.json({ message: "Peça deletada com sucesso." });
   } catch (error) {
     res.status(500).json({ message: "Erro ao deletar peça." });
+  }
+});
+
+// =========================================================================
+// ROTAS DE HISTÓRICO (HISTÓRICO DE ESTOQUE & HISTÓRICO DE VENDAS)
+// =========================================================================
+app.get('/historico', async (req, res) => {
+  try {
+    const registros = await Historico.find().sort({ data: -1 }).limit(500);
+    res.json(registros);
+  } catch (error) {
+    res.status(500).json({ message: "Erro ao buscar histórico." });
+  }
+});
+
+// Registrar venda ou saída manual de estoque (com baixa automática opcional no estoque da peça)
+app.post('/historico', async (req, res) => {
+  try {
+    const {
+      tipo,
+      pecaId,
+      codigoPeca,
+      nomePeca,
+      marca,
+      quantidade,
+      valorUnitario,
+      valorTotal,
+      motivo,
+      cliente,
+      vendedor,
+      orcamentoNumero,
+      itensVenda,
+      baixarEstoque
+    } = req.body;
+
+    const qtdNum = Math.max(1, Number(quantidade) || 1);
+
+    // Se for saída/venda de uma peça específica e pedir baixa no estoque:
+    if (baixarEstoque !== false && (pecaId || codigoPeca)) {
+      let pecaAlvo = null;
+      if (pecaId && mongoose.Types.ObjectId.isValid(pecaId)) {
+        pecaAlvo = await Peca.findById(pecaId);
+      }
+      if (!pecaAlvo && codigoPeca) {
+        pecaAlvo = await Peca.findOne({ id: String(codigoPeca) });
+      }
+      if (pecaAlvo) {
+        pecaAlvo.estoque = Math.max(0, (Number(pecaAlvo.estoque) || 0) - qtdNum);
+        await pecaAlvo.save();
+      }
+    }
+
+    // Se for uma venda de orçamento com vários itens, dá baixa em cada item do estoque e cria também o registro de saída
+    if (Array.isArray(itensVenda) && itensVenda.length > 0 && baixarEstoque !== false) {
+      for (const item of itensVenda) {
+        if (item.codigo && item.codigo !== 'AVULSO' && item.codigo !== '-') {
+          const pecaItem = await Peca.findOne({ id: String(item.codigo).replace('#', '').trim() });
+          if (pecaItem) {
+            const qtdItem = Math.max(1, Number(item.qtd) || 1);
+            pecaItem.estoque = Math.max(0, (Number(pecaItem.estoque) || 0) - qtdItem);
+            await pecaItem.save();
+
+            await Historico.create({
+              tipo: 'saida_estoque',
+              pecaId: String(pecaItem._id),
+              codigoPeca: pecaItem.id,
+              nomePeca: pecaItem.nome,
+              marca: pecaItem.marca,
+              quantidade: qtdItem,
+              valorUnitario: Number(item.precoUnit) || pecaItem.preco || 0,
+              valorTotal: Number(item.total) || ((Number(item.precoUnit) || 0) * qtdItem),
+              motivo: `Saída por Venda (Orçamento Nº ${orcamentoNumero || '-'})`,
+              cliente: cliente || 'Consumidor',
+              vendedor: vendedor || 'Admin'
+            });
+          }
+        }
+      }
+    }
+
+    const novoRegistro = new Historico({
+      tipo: tipo || 'venda',
+      pecaId,
+      codigoPeca,
+      nomePeca,
+      marca,
+      quantidade: qtdNum,
+      valorUnitario: Number(valorUnitario) || 0,
+      valorTotal: Number(valorTotal) || ((Number(valorUnitario) || 0) * qtdNum),
+      motivo: motivo || (tipo === 'venda' ? 'Venda realizada' : 'Saída de estoque'),
+      cliente: cliente || 'Consumidor',
+      vendedor: vendedor || 'Admin',
+      orcamentoNumero,
+      itensVenda: Array.isArray(itensVenda) ? itensVenda : []
+    });
+
+    await novoRegistro.save();
+    res.status(201).json(novoRegistro);
+  } catch (error) {
+    res.status(500).json({ message: "Erro ao registrar no histórico." });
+  }
+});
+
+app.delete('/historico/:_id', async (req, res) => {
+  try {
+    await Historico.findByIdAndDelete(req.params._id);
+    res.json({ message: "Registro removido do histórico." });
+  } catch (error) {
+    res.status(500).json({ message: "Erro ao remover registro." });
   }
 });
 
